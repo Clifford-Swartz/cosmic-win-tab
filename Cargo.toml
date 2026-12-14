@@ -1,0 +1,19 @@
+[package]
+name = "cosmic-win-tab"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1"
+ab_glyph = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "ico", "jpeg"] }
+libc = "0.2"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+cosmic-protocols = { version = "0.2", features = ["client"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
