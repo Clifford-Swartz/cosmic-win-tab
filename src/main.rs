@@ -53,6 +53,18 @@ const TRIGGER_KEYS: [u32; 4] = [
     126, // KEY_RIGHTMETA
 ];
 
+/// Minimum age before proactively capturing a newly announced foreign toplevel.
+/// Workaround for a fatal `cosmic-comp` compositor bug (`image_copy_capture/user_data.rs:199`):
+/// Xwayland announces `X11Surface` on `MapNotify` BEFORE associating its Wayland `wl_surface`
+/// (`WL_SURFACE_ID`). Calling `ext_image_copy_capture_manager_v1.create_session` while
+/// `surface.wl_surface()` is `None` causes Smithay to reject the session without calling
+/// `add_session`, and destroying that rejected session while the toplevel still exists panics
+/// `cosmic-comp` on `Option::unwrap()`.
+const XWAYLAND_SETTLE_DELAY: Duration = Duration::from_millis(650);
+const OVERLAY_MIN_CAPTURE_AGE: Duration = Duration::from_millis(350);
+const QUARANTINE_REAP_DELAY: Duration = Duration::from_millis(350);
+const CAPTURE_BACKOFF_DELAY: Duration = Duration::from_millis(2000);
+
 fn socket_path() -> PathBuf {
     let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
     PathBuf::from(dir).join("cosmic-win-tab.sock")
@@ -151,6 +163,9 @@ struct TrackedWindow {
     mru_seq: u64,
     raw_w: u32,
     raw_h: u32,
+    created_at: Instant,
+    pending_settle_capture: bool,
+    capture_backoff_until: Option<Instant>,
     thumb: Option<RgbaThumb>,
     last_thumb_at: Option<Instant>,
 }
@@ -159,6 +174,7 @@ struct CaptureJob {
     win_uid: u64,
     src: ext_image_capture_source_v1::ExtImageCaptureSourceV1,
     session: ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1,
+    session_accepted: bool,
     frame: Option<ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1>,
     shm_alloc: Option<ShmAlloc>,
     buf_w: u32,
@@ -169,17 +185,15 @@ struct CaptureJob {
     started_at: Instant,
 }
 
-impl CaptureJob {
-    fn cleanup(self) {
-        if let Some(f) = self.frame {
-            f.destroy();
-        }
-        if let Some(a) = self.shm_alloc {
-            a.destroy();
-        }
-        self.session.destroy();
-        self.src.destroy();
-    }
+/// Holds rejected `ExtImageCopyCaptureSessionV1` objects (where `cosmic-comp`'s
+/// `capture_constraints` returned `None` so `ImageCopySessionsData` was never inserted
+/// into `CosmicSurface::user_data()`). Destroying them only AFTER the toplevel has closed
+/// ensures `Weak::upgrade()` in `cosmic-comp`'s `session_destroyed` returns `None` instead
+/// of panicking `cosmic-comp` at `image_copy_capture/user_data.rs:199`.
+struct QuarantinedSession {
+    win_uid: u64,
+    closed_at: Option<Instant>,
+    session: ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1,
 }
 
 struct OverlaySession {
@@ -224,10 +238,12 @@ struct DaemonState {
 
     next_uid: u64,
     mru_clock: u64,
+    startup_discovery: bool,
     windows: Vec<TrackedWindow>,
 
     capture_queue: VecDeque<u64>,
     active_capture: Option<CaptureJob>,
+    quarantined_sessions: Vec<QuarantinedSession>,
 
     next_buf_id: u64,
     live_hud_buffers: HashMap<u64, ShmAlloc>,
@@ -261,9 +277,11 @@ impl DaemonState {
             cosmic_mgr: None,
             next_uid: 1,
             mru_clock: 10,
+            startup_discovery: true,
             windows: Vec::new(),
             capture_queue: VecDeque::new(),
             active_capture: None,
+            quarantined_sessions: Vec::new(),
             next_buf_id: 1,
             live_hud_buffers: HashMap::new(),
             overlay: None,
@@ -290,6 +308,119 @@ impl DaemonState {
         }
     }
 
+    fn is_window_switcher_visible(w: &TrackedWindow) -> bool {
+        if w.closed || w.app_id == "cosmic-win-tab" {
+            return false;
+        }
+        if w.title.is_empty() && w.app_id.is_empty() {
+            return false;
+        }
+        let t = w.title.trim();
+        if t.eq_ignore_ascii_case("Wine System Tray") {
+            return false;
+        }
+        // Filter untitled Steam/Wine/Proton splash & systray helper windows
+        if t.is_empty() {
+            if w.app_id.eq_ignore_ascii_case("steam") || w.app_id.starts_with("steam_app_") {
+                return false;
+            }
+            if w.raw_w > 0 && w.raw_h > 0 && (w.raw_h < 90 || w.raw_w < 120) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn is_capture_ready(w: &TrackedWindow, min_age: Duration) -> bool {
+        if !Self::is_window_switcher_visible(w) || w.is_minimized {
+            return false;
+        }
+        if w.created_at.elapsed() < min_age {
+            return false;
+        }
+        if let Some(until) = w.capture_backoff_until {
+            if Instant::now() < until {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn finish_or_quarantine_job(&mut self, job: CaptureJob) {
+        if let Some(f) = job.frame {
+            f.destroy();
+        }
+        if let Some(a) = job.shm_alloc {
+            a.destroy();
+        }
+        job.src.destroy();
+
+        if job.session_accepted {
+            job.session.destroy();
+        } else {
+            let mut still_open = false;
+            if let Some(w) = self.windows.iter_mut().find(|w| w.uid == job.win_uid && !w.closed) {
+                still_open = true;
+                w.capture_backoff_until = Some(Instant::now() + CAPTURE_BACKOFF_DELAY);
+            }
+            self.quarantined_sessions.push(QuarantinedSession {
+                win_uid: job.win_uid,
+                closed_at: if still_open { None } else { Some(Instant::now()) },
+                session: job.session,
+            });
+        }
+    }
+
+    fn tick_settled_and_quarantined(&mut self) {
+        let now = Instant::now();
+        let mut ready_uids = Vec::new();
+        for w in &mut self.windows {
+            if w.pending_settle_capture && w.created_at.elapsed() >= XWAYLAND_SETTLE_DELAY {
+                w.pending_settle_capture = false;
+                if Self::is_capture_ready(w, XWAYLAND_SETTLE_DELAY) && w.thumb.is_none() {
+                    ready_uids.push(w.uid);
+                }
+            }
+        }
+        for uid in ready_uids {
+            self.enqueue_capture(uid, false);
+        }
+
+        self.quarantined_sessions.retain(|qs| {
+            if let Some(closed_at) = qs.closed_at {
+                if now.saturating_duration_since(closed_at) >= QUARANTINE_REAP_DELAY {
+                    qs.session.destroy();
+                    return false;
+                }
+            }
+            true
+        });
+    }
+
+    fn next_maintenance_timeout_ms(&self) -> Option<i32> {
+        let now = Instant::now();
+        let mut best: Option<Duration> = None;
+
+        for w in &self.windows {
+            if w.pending_settle_capture {
+                let rem = XWAYLAND_SETTLE_DELAY
+                    .saturating_sub(w.created_at.elapsed())
+                    .saturating_add(Duration::from_millis(8));
+                best = Some(best.map_or(rem, |b| b.min(rem)));
+            }
+        }
+        for qs in &self.quarantined_sessions {
+            if let Some(closed_at) = qs.closed_at {
+                let elapsed = now.saturating_duration_since(closed_at);
+                let rem = QUARANTINE_REAP_DELAY
+                    .saturating_sub(elapsed)
+                    .saturating_add(Duration::from_millis(10));
+                best = Some(best.map_or(rem, |b| b.min(rem)));
+            }
+        }
+        best.map(|d| (d.as_millis() as i32).clamp(1, 2000))
+    }
+
     fn enqueue_capture(&mut self, uid: u64, front: bool) {
         if self.active_capture.as_ref().is_some_and(|c| c.win_uid == uid) {
             return;
@@ -305,10 +436,12 @@ impl DaemonState {
     }
 
     fn pump_captures(&mut self, qh: &QueueHandle<Self>) {
+        self.tick_settled_and_quarantined();
+
         if let Some(ref job) = self.active_capture {
-            if job.started_at.elapsed() > Duration::from_millis(160) {
+            if job.started_at.elapsed() > Duration::from_millis(220) {
                 if let Some(stale) = self.active_capture.take() {
-                    stale.cleanup();
+                    self.finish_or_quarantine_job(stale);
                 }
             } else {
                 return;
@@ -320,11 +453,17 @@ impl DaemonState {
             return;
         };
 
+        let min_age = if self.overlay.is_some() {
+            OVERLAY_MIN_CAPTURE_AGE
+        } else {
+            XWAYLAND_SETTLE_DELAY
+        };
+
         while let Some(uid) = self.capture_queue.pop_front() {
             let Some(w) = self
                 .windows
                 .iter()
-                .find(|w| w.uid == uid && !w.closed && !w.is_minimized)
+                .find(|w| w.uid == uid && Self::is_capture_ready(w, min_age))
             else {
                 continue;
             };
@@ -339,6 +478,7 @@ impl DaemonState {
                 win_uid: uid,
                 src,
                 session,
+                session_accepted: false,
                 frame: None,
                 shm_alloc: None,
                 buf_w: 0,
@@ -356,28 +496,7 @@ impl DaemonState {
         let mut valid: Vec<&TrackedWindow> = self
             .windows
             .iter()
-            .filter(|w| {
-                if w.closed || w.app_id == "cosmic-win-tab" {
-                    return false;
-                }
-                if w.title.is_empty() && w.app_id.is_empty() {
-                    return false;
-                }
-                let t = w.title.trim();
-                if t.eq_ignore_ascii_case("Wine System Tray") {
-                    return false;
-                }
-                // Filter Wine/Proton untitled systray/helper strips (e.g. 250x32 tray host)
-                if t.is_empty() {
-                    if w.app_id.starts_with("steam_app_") {
-                        return false;
-                    }
-                    if w.raw_w > 0 && w.raw_h > 0 && (w.raw_h < 90 || w.raw_w < 120) {
-                        return false;
-                    }
-                }
-                true
-            })
+            .filter(|w| Self::is_window_switcher_visible(w))
             .collect();
         // Currently active window goes to slot 0, then descending MRU seq
         valid.sort_by(|a, b| {
@@ -414,9 +533,13 @@ impl DaemonState {
             return;
         }
 
-        // Queue fresh thumbnail captures for visible windows (active window first!)
+        // Queue fresh thumbnail captures for settled visible windows (active window first!)
         for &uid in order.iter().rev() {
-            if let Some(w) = self.windows.iter().find(|w| w.uid == uid && !w.is_minimized) {
+            if let Some(w) = self
+                .windows
+                .iter()
+                .find(|w| w.uid == uid && Self::is_capture_ready(w, OVERLAY_MIN_CAPTURE_AGE))
+            {
                 let stale = w
                     .last_thumb_at
                     .map(|t| t.elapsed() > Duration::from_millis(800))
@@ -1002,6 +1125,11 @@ impl Dispatch<ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1, ()> for Da
                 (Some(info), true) => Some(info.get_cosmic_toplevel(&toplevel, qh, uid)),
                 _ => None,
             };
+            let created_at = if st.startup_discovery {
+                Instant::now() - Duration::from_secs(10)
+            } else {
+                Instant::now()
+            };
             st.windows.push(TrackedWindow {
                 uid,
                 ext_handle: toplevel,
@@ -1014,6 +1142,9 @@ impl Dispatch<ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1, ()> for Da
                 mru_seq: uid,
                 raw_w: 0,
                 raw_h: 0,
+                created_at,
+                pending_settle_capture: false,
+                capture_backoff_until: None,
                 thumb: None,
                 last_thumb_at: None,
             });
@@ -1053,11 +1184,16 @@ impl Dispatch<ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1, ()> fo
                 }
                 ext_foreign_toplevel_handle_v1::Event::Done => {
                     if w.thumb.is_none() && !w.is_minimized && !w.closed && w.app_id != "cosmic-win-tab" {
-                        trigger_cap = Some(w.uid);
+                        if Self::is_capture_ready(w, XWAYLAND_SETTLE_DELAY) {
+                            trigger_cap = Some(w.uid);
+                        } else {
+                            w.pending_settle_capture = true;
+                        }
                     }
                 }
                 ext_foreign_toplevel_handle_v1::Event::Closed => {
                     w.closed = true;
+                    w.pending_settle_capture = false;
                     if let Some(ch) = w.cosmic_handle.take() {
                         ch.destroy();
                     }
@@ -1072,6 +1208,13 @@ impl Dispatch<ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1, ()> fo
             st.pump_captures(qh);
         }
         if let Some(cuid) = closed_uid {
+            st.capture_queue.retain(|&u| u != cuid);
+            let closed_now = Instant::now();
+            for qs in &mut st.quarantined_sessions {
+                if qs.win_uid == cuid && qs.closed_at.is_none() {
+                    qs.closed_at = Some(closed_now);
+                }
+            }
             st.windows.retain(|w| w.uid != cuid);
             if let Some(ref mut ov) = st.overlay {
                 ov.order.retain(|&u| u != cuid);
@@ -1134,7 +1277,11 @@ impl Dispatch<zcosmic_toplevel_handle_v1::ZcosmicToplevelHandleV1, u64> for Daem
                     && !is_min
                     && w.app_id != "cosmic-win-tab"
                 {
-                    cap_uid = Some(w.uid);
+                    if Self::is_capture_ready(w, XWAYLAND_SETTLE_DELAY) {
+                        cap_uid = Some(w.uid);
+                    } else {
+                        w.pending_settle_capture = true;
+                    }
                 }
             }
             if let Some(u) = cap_uid {
@@ -1193,21 +1340,24 @@ impl Dispatch<ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1, u
         }
         match event {
             ext_image_copy_capture_session_v1::Event::BufferSize { width, height } => {
+                job.session_accepted = true;
                 job.buf_w = width;
                 job.buf_h = height;
             }
             ext_image_copy_capture_session_v1::Event::ShmFormat {
                 format: WEnum::Value(fmt),
             } => {
+                job.session_accepted = true;
                 job.shm_formats.push(fmt);
             }
             ext_image_copy_capture_session_v1::Event::Done => {
+                job.session_accepted = true;
                 if job.frame.is_some() {
                     return;
                 }
                 if job.buf_w == 0 || job.buf_h == 0 {
                     if let Some(dead) = st.active_capture.take() {
-                        dead.cleanup();
+                        st.finish_or_quarantine_job(dead);
                     }
                     st.pump_captures(qh);
                     return;
@@ -1238,7 +1388,7 @@ impl Dispatch<ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1, u
                     }
                     Err(_) => {
                         if let Some(dead) = st.active_capture.take() {
-                            dead.cleanup();
+                            st.finish_or_quarantine_job(dead);
                         }
                         st.pump_captures(qh);
                     }
@@ -1246,7 +1396,7 @@ impl Dispatch<ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1, u
             }
             ext_image_copy_capture_session_v1::Event::Stopped => {
                 if let Some(dead) = st.active_capture.take() {
-                    dead.cleanup();
+                    st.finish_or_quarantine_job(dead);
                 }
                 st.pump_captures(qh);
             }
@@ -1317,6 +1467,7 @@ impl Dispatch<ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1, u64> 
                             if let Some(win) = st.windows.iter_mut().find(|w| w.uid == *uid) {
                                 win.raw_w = w;
                                 win.raw_h = h;
+                                win.capture_backoff_until = None;
                                 win.thumb = Some(thumb);
                                 win.last_thumb_at = Some(Instant::now());
                             }
@@ -1329,13 +1480,13 @@ impl Dispatch<ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1, u64> 
                             }
                         }
                     }
-                    done_job.cleanup();
+                    st.finish_or_quarantine_job(done_job);
                 }
                 st.pump_captures(qh);
             }
             ext_image_copy_capture_frame_v1::Event::Failed { .. } => {
                 if let Some(dead) = st.active_capture.take() {
-                    dead.cleanup();
+                    st.finish_or_quarantine_job(dead);
                 }
                 st.pump_captures(qh);
             }
@@ -1409,6 +1560,7 @@ fn run_daemon() -> Result<()> {
     st.attach_missing_cosmic_handles(&qh);
     eq.roundtrip(&mut st)?;
     eq.roundtrip(&mut st)?;
+    st.startup_discovery = false;
     st.pump_captures(&qh);
     flush_wayland(&eq)?;
 
@@ -1460,9 +1612,16 @@ fn run_daemon() -> Result<()> {
         }
         if st.active_capture.is_some() {
             timeout_ms = if timeout_ms < 0 {
-                160
+                220
             } else {
-                timeout_ms.min(160)
+                timeout_ms.min(220)
+            };
+        }
+        if let Some(maint_ms) = st.next_maintenance_timeout_ms() {
+            timeout_ms = if timeout_ms < 0 {
+                maint_ms
+            } else {
+                timeout_ms.min(maint_ms)
             };
         }
 
@@ -1589,6 +1748,7 @@ fn run_preview_png(out_png: &Path) -> Result<()> {
     st.attach_missing_cosmic_handles(&qh);
     eq.roundtrip(&mut st)?;
     eq.roundtrip(&mut st)?;
+    st.startup_discovery = false;
 
     let order = st.sorted_switcher_windows();
     println!("Discovered {} open toplevel windows:", order.len());
