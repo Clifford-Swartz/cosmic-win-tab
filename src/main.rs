@@ -9,8 +9,8 @@ use cosmic_protocols::{
 };
 use icons::{scale_window_capture_to_thumb, IconCache, RgbaThumb};
 use render::{
-    compute_layout, load_system_font, premul_bgra_to_rgba_png, render_hud_premul_bgra, CardView,
-    LayoutMetrics, THUMB_H, THUMB_W,
+    close_button_rect, compute_layout, load_system_font, premul_bgra_to_rgba_png,
+    render_hud_premul_bgra, CardView, LayoutMetrics, THUMB_H, THUMB_W,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
@@ -205,11 +205,35 @@ struct OverlaySession {
     layout: LayoutMetrics,
     selected: usize,
     hovered: Option<usize>,
+    hovered_close: Option<usize>,
     pointer_xy: (f64, f64),
     held_triggers: HashSet<u32>,
     saw_keyboard_enter: bool,
     fast_tap_deadline: Option<Instant>,
     last_step_at: Instant,
+}
+
+impl OverlaySession {
+    fn refresh_hover(&mut self) -> bool {
+        let (new_hov, new_close) = if self.pointer_xy.0 < 0.0 || self.pointer_xy.1 < 0.0 {
+            (None, None)
+        } else {
+            let mx = self.pointer_xy.0 as i32;
+            let my = self.pointer_xy.1 as i32;
+            let hov = self.layout.cards.iter().position(|r| {
+                mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h
+            });
+            let c_hov = hov.filter(|&idx| {
+                let cb = close_button_rect(&self.layout.cards[idx]);
+                mx >= cb.x && mx < cb.x + cb.w && my >= cb.y && my < cb.y + cb.h
+            });
+            (hov, c_hov)
+        };
+        let changed = new_hov != self.hovered || new_close != self.hovered_close;
+        self.hovered = new_hov;
+        self.hovered_close = new_close;
+        changed
+    }
 }
 
 enum OverlayAction {
@@ -596,6 +620,7 @@ impl DaemonState {
             layout,
             selected,
             hovered: None,
+            hovered_close: None,
             pointer_xy: (-1.0, -1.0),
             held_triggers: HashSet::new(),
             saw_keyboard_enter: false,
@@ -616,6 +641,7 @@ impl DaemonState {
         let order = ov.order.clone();
         let selected = ov.selected;
         let hovered = ov.hovered;
+        let hovered_close = ov.hovered_close;
 
         let buf_id = self.next_buf_id;
         self.next_buf_id += 1;
@@ -678,6 +704,7 @@ impl DaemonState {
                     &card_views,
                     selected.min(card_views.len().saturating_sub(1)),
                     hovered,
+                    hovered_close,
                     self.font.as_ref(),
                 );
             }
@@ -692,6 +719,16 @@ impl DaemonState {
         }
         self.live_hud_buffers.insert(buf_id, alloc);
         self.needs_repaint = false;
+    }
+
+    fn request_close_window(&mut self, uid: u64) {
+        if let Some(ref mgr) = self.cosmic_mgr {
+            if let Some(w) = self.windows.iter().find(|w| w.uid == uid && !w.closed) {
+                if let Some(ref ch) = w.cosmic_handle {
+                    mgr.close(ch);
+                }
+            }
+        }
     }
 
     fn close_overlay_and_apply(&mut self, action: OverlayAction) {
@@ -969,6 +1006,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for DaemonState {
                                 st.needs_repaint = true;
                             }
                         }
+                        111 | 14 | 17 | 16 | 62 => {
+                            // Delete (111), Backspace (14), W (17), Q (16), or F4 (62):
+                            // Close highlighted window while keeping the Alt-Tab overlay open!
+                            if let Some(&uid) = ov.order.get(ov.selected) {
+                                st.request_close_window(uid);
+                            }
+                        }
                         _ => {}
                     }
                 } else if TRIGGER_KEYS.contains(&key) {
@@ -1011,19 +1055,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for DaemonState {
                 ..
             } => {
                 ov.pointer_xy = (surface_x, surface_y);
-                let mx = surface_x as i32;
-                let my = surface_y as i32;
-                let hit = ov.layout.cards.iter().position(|r| {
-                    mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h
-                });
-                if hit != ov.hovered {
-                    ov.hovered = hit;
+                if ov.refresh_hover() {
                     st.needs_repaint = true;
                 }
             }
             wl_pointer::Event::Leave { .. } => {
-                if ov.hovered.is_some() {
-                    ov.hovered = None;
+                ov.pointer_xy = (-1.0, -1.0);
+                if ov.refresh_hover() {
                     st.needs_repaint = true;
                 }
             }
@@ -1032,18 +1070,26 @@ impl Dispatch<wl_pointer::WlPointer, ()> for DaemonState {
                 state: WEnum::Value(wl_pointer::ButtonState::Pressed),
                 ..
             } => {
+                ov.refresh_hover();
                 if button == 0x110 {
-                    // BTN_LEFT
-                    let mx = ov.pointer_xy.0 as i32;
-                    let my = ov.pointer_xy.1 as i32;
-                    if let Some(idx) = ov.layout.cards.iter().position(|r| {
-                        mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h
-                    }) {
+                    // BTN_LEFT: click `×` close button to close window in-place, else click card to focus
+                    if let Some(cidx) = ov.hovered_close {
+                        if let Some(&uid) = ov.order.get(cidx) {
+                            st.request_close_window(uid);
+                        }
+                    } else if let Some(idx) = ov.hovered {
                         if let Some(&uid) = ov.order.get(idx) {
                             st.pending_overlay_action = Some(OverlayAction::Commit(uid));
                         }
                     } else {
                         st.pending_overlay_action = Some(OverlayAction::Cancel);
+                    }
+                } else if button == 0x112 {
+                    // BTN_MIDDLE: middle-click anywhere on a card closes that window in-place!
+                    if let Some(idx) = ov.hovered {
+                        if let Some(&uid) = ov.order.get(idx) {
+                            st.request_close_window(uid);
+                        }
                     }
                 }
             }
@@ -1224,6 +1270,7 @@ impl Dispatch<ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1, ()> fo
                     ov.selected = ov.selected.min(ov.order.len() - 1);
                     ov.layout = compute_layout(ov.order.len());
                     ov.layer_surface.set_size(ov.layout.surf_w, ov.layout.surf_h);
+                    ov.refresh_hover();
                     st.needs_repaint = true;
                 }
             }
@@ -1684,6 +1731,11 @@ fn run_daemon() -> Result<()> {
                     "cancel" | "close" => {
                         st.close_overlay_and_apply(OverlayAction::Cancel);
                     }
+                    "close-selected" | "kill-selected" => {
+                        if let Some(uid) = st.overlay.as_ref().and_then(|ov| ov.order.get(ov.selected).copied()) {
+                            st.request_close_window(uid);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1836,7 +1888,8 @@ fn run_preview_png(out_png: &Path) -> Result<()> {
         &layout,
         &card_views,
         selected,
-        None,
+        Some(0),
+        Some(0),
         st.font.as_ref(),
     );
     let img = premul_bgra_to_rgba_png(&buf, layout.surf_w, layout.surf_h);
@@ -1856,6 +1909,7 @@ fn main() -> Result<()> {
         Some("daemon") => run_daemon(),
         Some("prev") | Some("shift-alt-tab") => send_command("prev"),
         Some("cancel") | Some("close") => send_command("cancel"),
+        Some("close-selected") | Some("kill-selected") => send_command("close-selected"),
         Some("preview") => {
             let out = args
                 .next()

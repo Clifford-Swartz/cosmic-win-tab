@@ -29,6 +29,16 @@ pub struct CardRect {
     pub h: i32,
 }
 
+#[inline]
+pub fn close_button_rect(card: &CardRect) -> CardRect {
+    CardRect {
+        x: card.x + card.w - 34,
+        y: card.y + 8,
+        w: 24,
+        h: 24,
+    }
+}
+
 pub struct LayoutMetrics {
     pub surf_w: u32,
     pub surf_h: u32,
@@ -289,6 +299,50 @@ fn draw_text_ellipsized(
     }
 }
 
+#[inline]
+fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let vx = bx - ax;
+    let vy = by - ay;
+    let wx = px - ax;
+    let wy = py - ay;
+    let len2 = (vx * vx + vy * vy).max(1e-6);
+    let t = ((wx * vx + wy * vy) / len2).clamp(0.0, 1.0);
+    (px - (ax + t * vx)).hypot(py - (ay + t * vy))
+}
+
+fn draw_close_x_glyph(
+    buf: &mut [u8],
+    bw: u32,
+    bh: u32,
+    btn: &CardRect,
+    col: (u8, u8, u8, f32),
+) {
+    let cx = btn.x as f32 + btn.w as f32 * 0.5;
+    let cy = btn.y as f32 + btn.h as f32 * 0.5;
+    let arm = 4.6f32;
+    let half_stroke = 0.92f32;
+
+    let x0 = btn.x.max(0);
+    let y0 = btn.y.max(0);
+    let x1 = (btn.x + btn.w).min(bw as i32);
+    let y1 = (btn.y + btn.h).min(bh as i32);
+
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let fx = px as f32 + 0.5;
+            let fy = py as f32 + 0.5;
+            let d1 = dist_to_segment(fx, fy, cx - arm, cy - arm, cx + arm, cy + arm);
+            let d2 = dist_to_segment(fx, fy, cx - arm, cy + arm, cx + arm, cy - arm);
+            let d = d1.min(d2);
+            let cov = (half_stroke + 0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let didx = (((py as u32) * bw + (px as u32)) * 4) as usize;
+                blend_premul_bgra(&mut buf[didx..didx + 4], col.0, col.1, col.2, col.3 * cov);
+            }
+        }
+    }
+}
+
 /// Render the full Windows-11-style Alt-Tab HUD into a pre-multiplied BGRA (`Argb8888` LE) buffer.
 pub fn render_hud_premul_bgra(
     buf: &mut [u8],
@@ -296,6 +350,7 @@ pub fn render_hud_premul_bgra(
     cards: &[CardView<'_>],
     selected: usize,
     hovered: Option<usize>,
+    hovered_close: Option<usize>,
     font: Option<&FontArc>,
 ) {
     buf.fill(0);
@@ -352,11 +407,11 @@ pub fn render_hud_premul_bgra(
         let iy = rect.y + 10;
         blit_rgba_clipped_rrect(buf, bw, bh, card.icon, ix, iy, None);
 
-        let mut max_title_w = (rect.w - 54) as f32;
+        let mut max_title_w = (rect.w - 82) as f32;
         if card.is_minimized {
             max_title_w -= 42.0;
-            let pill_x = rect.x + rect.w - 48;
-            let pill_y = rect.y + 12;
+            let pill_x = rect.x + rect.w - 76;
+            let pill_y = rect.y + 11;
             fill_and_stroke_rrect(
                 buf,
                 bw,
@@ -383,6 +438,41 @@ pub fn render_hud_premul_bgra(
                     (251, 191, 36, 0.98),
                 );
             }
+        }
+
+        // Windows-11-style per-card close button (`×`) in top-right corner
+        let cbtn = close_button_rect(rect);
+        let is_close_hov = hovered_close == Some(idx);
+        if is_close_hov {
+            fill_and_stroke_rrect(
+                buf,
+                bw,
+                bh,
+                cbtn.x,
+                cbtn.y,
+                cbtn.w,
+                cbtn.h,
+                6.0,
+                (220, 38, 38, 0.96),
+                Some(((248, 113, 113, 0.95), 1.0)),
+            );
+            draw_close_x_glyph(buf, bw, bh, &cbtn, (255, 255, 255, 1.0));
+        } else if is_sel || is_hov {
+            fill_and_stroke_rrect(
+                buf,
+                bw,
+                bh,
+                cbtn.x,
+                cbtn.y,
+                cbtn.w,
+                cbtn.h,
+                6.0,
+                (255, 255, 255, 0.09),
+                Some(((255, 255, 255, 0.16), 1.0)),
+            );
+            draw_close_x_glyph(buf, bw, bh, &cbtn, (226, 232, 240, 0.92));
+        } else {
+            draw_close_x_glyph(buf, bw, bh, &cbtn, (148, 163, 184, 0.44));
         }
 
         if let Some(f) = font {
@@ -462,35 +552,50 @@ pub fn render_hud_premul_bgra(
             } else {
                 sel_card.app_name.to_string()
             };
-            draw_text_ellipsized(
-                buf,
-                bw,
-                bh,
-                f,
-                &full,
-                OUTER_PAD_X as f32,
-                foot_y,
-                13.5,
-                (bw as f32) * 0.56,
-                (125, 211, 252, 0.95),
-            );
-        }
-        let hint = "Tab / Arrows: cycle   •   Release Alt / Click: focus   •   Esc: cancel";
-        let hw = measure_text(f, hint, 12.5);
-        if (bw as f32) > hw + 260.0 {
-            draw_text_ellipsized(
-                buf,
-                bw,
-                bh,
-                f,
-                hint,
-                (bw as f32) - OUTER_PAD_X as f32 - hw,
-                foot_y,
-                12.5,
-                hw + 12.0,
-                (148, 163, 184, 0.78),
-            );
-        }
+                draw_text_ellipsized(
+                    buf,
+                    bw,
+                    bh,
+                    f,
+                    &full,
+                    OUTER_PAD_X as f32,
+                    foot_y,
+                    13.5,
+                    (bw as f32) * 0.44,
+                    (125, 211, 252, 0.95),
+                );
+            }
+            let full_hint = "Tab / Arrows: cycle   •   W / Del / Mid-Click / ×: close   •   Release Alt / Click: focus   •   Esc: cancel";
+            let short_hint = "W / Del / ×: close   •   Click: focus   •   Esc: cancel";
+            let full_hw = measure_text(f, full_hint, 12.2);
+            let short_hw = measure_text(f, short_hint, 12.2);
+            if (bw as f32) > full_hw + 230.0 {
+                draw_text_ellipsized(
+                    buf,
+                    bw,
+                    bh,
+                    f,
+                    full_hint,
+                    (bw as f32) - OUTER_PAD_X as f32 - full_hw,
+                    foot_y,
+                    12.2,
+                    full_hw + 12.0,
+                    (148, 163, 184, 0.80),
+                );
+            } else if (bw as f32) > short_hw + 140.0 {
+                draw_text_ellipsized(
+                    buf,
+                    bw,
+                    bh,
+                    f,
+                    short_hint,
+                    (bw as f32) - OUTER_PAD_X as f32 - short_hw,
+                    foot_y,
+                    12.2,
+                    short_hw + 12.0,
+                    (148, 163, 184, 0.80),
+                );
+            }
     }
 }
 

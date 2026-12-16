@@ -2,7 +2,7 @@
 
 A fast, zero-bloat **Windows-11-style live window thumbnail `Alt+Tab` switcher** for the **Pop!_OS COSMIC Wayland** desktop, written in pure Rust.
 
-COSMIC's stock `Alt+Tab` shows a text-only vertical list of windows. `cosmic-win-tab` replaces it with a hardware-crisp dark acrylic `wlr-layer-shell` overlay featuring live per-window thumbnails captured directly from the COSMIC compositor, freedesktop app icons, MRU focus ordering, keyboard navigation (`Alt+Tab`, `Alt+Shift+Tab`, arrow keys, `Enter`, `Esc`), and click-to-activate / hover selection.
+COSMIC's stock `Alt+Tab` shows a text-only vertical list of windows. `cosmic-win-tab` replaces it with a hardware-crisp dark acrylic `wlr-layer-shell` overlay featuring live per-window thumbnails captured directly from the COSMIC compositor, freedesktop app icons, MRU focus ordering, keyboard navigation (`Alt+Tab`, `Alt+Shift+Tab`, arrow keys, `Enter`, `Esc`), click-to-activate / hover selection, and **in-switcher window closing** (click the per-card `×` button, middle-click any card, or press `W` / `Q` / `Delete` / `Backspace` / `F4` while holding `Alt` to close clutter windows without leaving the `Alt+Tab` screen).
 
 ## Architecture
 
