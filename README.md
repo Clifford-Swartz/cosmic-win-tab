@@ -61,4 +61,4 @@ cosmic-win-tab preview
 
 ## License
 
-MIT
+MIT + NO CLAUDE License (`MITNC-1.0` / `LicenseRef-MITNC-1.0`) — see [`LICENSE`](./LICENSE).
